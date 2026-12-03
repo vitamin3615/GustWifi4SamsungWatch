@@ -29,6 +29,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
@@ -60,6 +61,9 @@ class PortalHoldService : Service() {
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var probeJob: Job? = null
     private var autoStopJob: Job? = null
+    private var sessionWatchdogJob: Job? = null
+
+    @Volatile
     private var sawCaptivePortal = false
 
     override fun onCreate() {
@@ -86,6 +90,7 @@ class PortalHoldService : Service() {
     private fun startSession() {
         releaseNetworkInternal()
         autoStopJob?.cancel()
+        sessionWatchdogJob?.cancel()
         sawCaptivePortal = false
 
         // Arm transactional Plan B automatically on Samsung Galaxy Watch (advanced flavor)
@@ -109,6 +114,14 @@ class PortalHoldService : Service() {
         )
         PortalLogger.log("Session started (planB=$planBArmed)")
 
+        // Hard 10-minute session cap so Wi-Fi hold and tunnel egress never stay open indefinitely
+        sessionWatchdogJob = scope.launch {
+            delay(MAX_SESSION_DURATION_MS)
+            PortalLogger.warn("Session hard timeout reached (10m) — stopping")
+            stopSession("SESSION_TIMEOUT")
+            stopSelf()
+        }
+
         val req = NetworkRequest.Builder()
             .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
             .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
@@ -118,7 +131,7 @@ class PortalHoldService : Service() {
             override fun onAvailable(network: Network) {
                 activeWifiNetwork = network
                 PortalLogger.log("Wi-Fi available (handle=${network.networkHandle})")
-                _state.value = _state.value.copy(wifiAvailable = true)
+                _state.update { it.copy(wifiAvailable = true) }
                 startProbeLoopIfNeeded()
             }
 
@@ -139,13 +152,13 @@ class PortalHoldService : Service() {
                 val ipv4 = linkProperties.linkAddresses
                     .firstOrNull { it.address.address.size == 4 }
                     ?.address?.hostAddress
-                _state.value = _state.value.copy(ipv4 = ipv4)
+                _state.update { it.copy(ipv4 = ipv4) }
             }
 
             override fun onLost(network: Network) {
                 PortalLogger.warn("Wi-Fi lost")
                 if (activeWifiNetwork == network) activeWifiNetwork = null
-                _state.value = _state.value.copy(wifiAvailable = false, ipv4 = null)
+                _state.update { it.copy(wifiAvailable = false, ipv4 = null) }
             }
         }
         networkCallback = cb
@@ -199,12 +212,15 @@ class PortalHoldService : Service() {
             is ProbeResult.CaptivePortal -> {
                 sawCaptivePortal = true
                 val prev = _state.value.lastPortalUrl
-                _state.value = _state.value.copy(
-                    phase = RelayPhase.PORTAL_DETECTED,
-                    lastPortalUrl = result.portalUrl,
-                )
+                _state.update {
+                    it.copy(
+                        phase = RelayPhase.PORTAL_DETECTED,
+                        lastPortalUrl = result.portalUrl,
+                    )
+                }
                 if (prev != result.portalUrl) {
-                    PortalLogger.log("Portal detected (${result.statusCode}): ${result.portalUrl}")
+                    val safeHost = PortalProbeClassifier.formatHostForDisplay(result.portalUrl)
+                    PortalLogger.log("Portal detected (${result.statusCode}): $safeHost")
                     updateHoldNotification("Open notification on Phone to sign in")
                     sendMessageToPhone(PortalPaths.MSG_PORTAL_URL, result.portalUrl)
                 }
@@ -232,10 +248,12 @@ class PortalHoldService : Service() {
         runCatching { cm.reportNetworkConnectivity(network, true) }
 
         PortalLogger.log("Wi-Fi validated ($reason)! Releasing hold in 5s.")
-        _state.value = _state.value.copy(
-            phase = RelayPhase.VALIDATED,
-            planBActive = false,
-        )
+        _state.update {
+            it.copy(
+                phase = RelayPhase.VALIDATED,
+                planBActive = false,
+            )
+        }
         updateHoldNotification("Guest Wi-Fi connected!")
 
         scope.launch {
@@ -266,6 +284,8 @@ class PortalHoldService : Service() {
     }
 
     private fun stopSession(reason: String) {
+        sessionWatchdogJob?.cancel()
+        sessionWatchdogJob = null
         releaseNetworkInternal()
         PlanBShieldProvider.restoreIfNeeded(this, reason)
         val finalPhase = if (_state.value.phase == RelayPhase.VALIDATED) RelayPhase.VALIDATED else RelayPhase.IDLE
@@ -279,6 +299,7 @@ class PortalHoldService : Service() {
         networkCallback?.let { runCatching { cm.unregisterNetworkCallback(it) } }
         networkCallback = null
         activeWifiNetwork = null
+        WatchTunnelRouter.closeAllActiveTunnels()
     }
 
     override fun onDestroy() {
@@ -320,6 +341,7 @@ class PortalHoldService : Service() {
     companion object {
         private const val CHANNEL_HOLD = "portalrelay_hold"
         private const val NOTIF_ID_HOLD = 1001
+        private const val MAX_SESSION_DURATION_MS = 600_000L
 
         const val ACTION_START = "io.github.portalrelay.wear.START"
         const val ACTION_STOP = "io.github.portalrelay.wear.STOP"
@@ -336,14 +358,14 @@ class PortalHoldService : Service() {
 
         fun onTunnelOpened(context: Context) {
             val n = tunnelCounter.incrementAndGet()
-            _state.value = _state.value.copy(activeTunnels = n)
-            // Extend Plan B window automatically while user is actively signing in
+            _state.update { it.copy(activeTunnels = n) }
+            // Extend Plan B window automatically while user is actively signing in (capped at 10m ceiling)
             PlanBShieldProvider.extendWindowIfActive(context, 180_000L)
         }
 
         fun onTunnelClosed() {
             val n = tunnelCounter.decrementAndGet().coerceAtLeast(0)
-            _state.value = _state.value.copy(activeTunnels = n)
+            _state.update { it.copy(activeTunnels = n) }
         }
     }
 }

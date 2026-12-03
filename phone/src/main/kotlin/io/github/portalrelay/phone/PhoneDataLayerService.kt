@@ -9,6 +9,7 @@ import androidx.core.app.NotificationCompat
 import com.google.android.gms.wearable.MessageEvent
 import com.google.android.gms.wearable.WearableListenerService
 import io.github.portalrelay.protocol.PortalPaths
+import io.github.portalrelay.protocol.PortalProbeClassifier
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -32,17 +33,22 @@ object CompanionState {
 
 /**
  * Receives portal URL and validation messages from the Watch.
- * Respects Android background-activity-launch restrictions by posting a high-priority
- * notification for the user to tap rather than launching an Activity from the background.
+ * Validates incoming URLs strictly against http/https schemes and length limits, and masks
+ * query parameters / tokens from lockscreen notifications.
  */
 class PhoneDataLayerService : WearableListenerService() {
 
     override fun onMessageReceived(event: MessageEvent) {
-        val payload = String(event.data, Charsets.UTF_8)
         when (event.path) {
             PortalPaths.MSG_PORTAL_URL -> {
-                CompanionState.onPortalUrl(payload)
-                postSignInNotification(event.sourceNodeId, payload)
+                val safeUrl = if (event.data.size <= PortalPaths.MAX_PORTAL_URL_LENGTH) {
+                    val raw = String(event.data, Charsets.UTF_8)
+                    PortalProbeClassifier.sanitizeAbsoluteHttpUrl(raw) ?: PortalPaths.DEFAULT_PROBE_URL
+                } else {
+                    PortalPaths.DEFAULT_PROBE_URL
+                }
+                CompanionState.onPortalUrl(safeUrl)
+                postSignInNotification(event.sourceNodeId, safeUrl)
             }
             PortalPaths.MSG_VALIDATED -> {
                 CompanionState.onValidated()
@@ -72,10 +78,12 @@ class PhoneDataLayerService : WearableListenerService() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 
+        val displayHost = PortalProbeClassifier.formatHostForDisplay(portalUrl)
         val notif = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_portalrelay)
             .setContentTitle("Sign in to Guest Wi-Fi for Watch")
-            .setContentText("Tap to open $portalUrl via Watch tunnel")
+            .setContentText("Tap to open $displayHost via Watch tunnel")
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setAutoCancel(true)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setContentIntent(pi)

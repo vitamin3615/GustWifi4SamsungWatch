@@ -20,6 +20,7 @@ import androidx.lifecycle.lifecycleScope
 import com.google.android.gms.wearable.Node
 import com.google.android.gms.wearable.Wearable
 import io.github.portalrelay.protocol.PortalPaths
+import io.github.portalrelay.protocol.PortalProbeClassifier
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -27,6 +28,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -176,10 +178,15 @@ class PhoneMainActivity : AppCompatActivity() {
             appendDiag("No watch connected via Wearable Data Layer. Tap Refresh first.")
             return
         }
-        val url = urlInput.text.toString().trim().ifEmpty { PortalPaths.DEFAULT_PROBE_URL }
+        val raw = urlInput.text.toString().trim().ifEmpty { PortalPaths.DEFAULT_PROBE_URL }
+        val safeUrl = PortalProbeClassifier.sanitizeAbsoluteHttpUrl(raw)
+        if (safeUrl == null) {
+            appendDiag("Invalid portal URL: only http:// and https:// addresses are allowed.")
+            return
+        }
         startActivity(Intent(this, PortalWebViewActivity::class.java).apply {
             putExtra(PortalWebViewActivity.EXTRA_NODE_ID, node.id)
-            putExtra(PortalWebViewActivity.EXTRA_PORTAL_URL, url)
+            putExtra(PortalWebViewActivity.EXTRA_PORTAL_URL, safeUrl)
         })
     }
 
@@ -215,22 +222,28 @@ class PhoneMainActivity : AppCompatActivity() {
                 (1..25).map { i ->
                     async {
                         val t0 = System.nanoTime()
-                        try {
-                            val ch = client.openChannel(node.id, "${PortalPaths.CHANNEL_BENCH_BURST}/$i").await()
+                        val elapsed = withTimeoutOrNull(10_000L) {
+                            var ch: com.google.android.gms.wearable.ChannelClient.Channel? = null
                             try {
+                                ch = client.openChannel(node.id, "${PortalPaths.CHANNEL_BENCH_BURST}/$i").await()
                                 val out = client.getOutputStream(ch).await()
                                 val input = client.getInputStream(ch).await()
                                 out.write(0x42)
                                 out.flush()
                                 val reply = input.read()
                                 if (reply != 0x42) throw IllegalStateException("Bad echo byte: $reply")
+                                (System.nanoTime() - t0) / 1_000_000L
+                            } catch (_: Exception) {
+                                null
                             } finally {
-                                runCatching { client.close(ch).await() }
+                                ch?.let { openCh -> runCatching { client.close(openCh).await() } }
                             }
-                            (System.nanoTime() - t0) / 1_000_000L
-                        } catch (_: Exception) {
+                        }
+                        if (elapsed == null) {
                             failures.incrementAndGet()
                             -1L
+                        } else {
+                            elapsed
                         }
                     }
                 }.awaitAll().filter { it >= 0L }.sorted()

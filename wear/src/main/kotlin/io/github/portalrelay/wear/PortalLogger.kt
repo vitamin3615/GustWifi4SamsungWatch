@@ -4,15 +4,15 @@ import android.util.Log
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import java.text.SimpleDateFormat
+import java.time.LocalTime
+import java.time.format.DateTimeFormatter
 import java.util.ArrayDeque
-import java.util.Date
 import java.util.Locale
 
 object PortalLogger {
     private const val TAG = "PortalRelayWear"
     private const val MAX_LINES = 80
-    private val fmt = SimpleDateFormat("HH:mm:ss", Locale.US)
+    private val fmt: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm:ss", Locale.US)
     private val lock = Any()
     private val buffer = ArrayDeque<String>(MAX_LINES)
 
@@ -20,7 +20,7 @@ object PortalLogger {
     val lines: StateFlow<List<String>> = _lines.asStateFlow()
 
     fun log(msg: String) {
-        val ts = fmt.format(Date())
+        val ts = LocalTime.now().format(fmt)
         val line = "$ts $msg"
         Log.i(TAG, msg)
         synchronized(lock) {
@@ -31,7 +31,7 @@ object PortalLogger {
     }
 
     fun warn(msg: String, tr: Throwable? = null) {
-        val ts = fmt.format(Date())
+        val ts = LocalTime.now().format(fmt)
         val full = if (tr != null) "$msg: ${tr.javaClass.simpleName}: ${tr.message}" else msg
         Log.w(TAG, full, tr)
         synchronized(lock) {

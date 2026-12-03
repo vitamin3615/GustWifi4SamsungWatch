@@ -4,6 +4,8 @@ import java.io.Closeable
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -22,17 +24,14 @@ fun interface RawChannelOpener {
 }
 
 /**
- * Pre-warmed idle channel pool implementing [TunnelTransport].
- *
- * Phase 0 Galaxy Watch 9 benchmarks showed Google Play Services serializes concurrent
- * ChannelClient opens (~63 ms/channel, p95 ~1.5s under a 25-channel burst). Keeping a small
- * pool of [poolSize] pre-opened channels (default 4) eliminates open latency on the critical
- * path while preserving GMS per-channel flow control and zero custom framing complexity.
+ * Pre-warmed idle channel pool implementing [TunnelTransport], with bounded handshake
+ * deadline enforcement so stalled Watch DNS/Bluetooth responses cannot pin Phone threads.
  */
 class PooledChannelTunnelTransport(
     private val opener: RawChannelOpener,
     private val poolSize: Int = 4,
     private val maxIdleAgeMs: Long = 45_000L,
+    private val handshakeTimeoutMs: Long = 15_000L,
     private val clockMs: () -> Long = { System.currentTimeMillis() },
 ) : TunnelTransport {
 
@@ -43,9 +42,13 @@ class PooledChannelTunnelTransport(
     private val refillPool: ExecutorService = Executors.newSingleThreadExecutor { r ->
         Thread(r, "portalrelay-channel-pool").apply { isDaemon = true }
     }
+    private val timeoutScheduler: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { r ->
+        Thread(r, "portalrelay-handshake-timer").apply { isDaemon = true }
+    }
 
     init {
         require(poolSize >= 1) { "poolSize must be >= 1" }
+        require(handshakeTimeoutMs >= 100L) { "handshakeTimeoutMs must be >= 100" }
         scheduleRefill()
     }
 
@@ -60,14 +63,21 @@ class PooledChannelTunnelTransport(
         val channel = acquireChannel()
         scheduleRefill()
 
+        // Watchdog closes the underlying channel if the remote watch stalls during handshake,
+        // unblocking readResponse() cleanly.
+        val watchdog = runCatching {
+            timeoutScheduler.schedule({ runCatching { channel.close() } }, handshakeTimeoutMs, TimeUnit.MILLISECONDS)
+        }.getOrNull()
+
         return try {
             ChannelHeaderCodec.writeRequest(channel.output, target)
             val replyCode = ChannelHeaderCodec.readResponse(channel.input)
+            watchdog?.cancel(false)
             if (replyCode != ChannelHeaderCodec.REPLY_SUCCEEDED) {
                 runCatching { channel.close() }
                 throw TunnelConnectException(
                     replyCode,
-                    "Watch failed connecting ${target.hostForLogging()}:${target.port} (code=$replyCode)",
+                    "Watch rejected connection (code=$replyCode)",
                 )
             }
             object : TunnelStream {
@@ -78,12 +88,14 @@ class PooledChannelTunnelTransport(
                 }
             }
         } catch (e: TunnelConnectException) {
+            watchdog?.cancel(false)
             throw e
         } catch (e: Exception) {
+            watchdog?.cancel(false)
             runCatching { channel.close() }
             throw TunnelConnectException(
                 ChannelHeaderCodec.REPLY_HOST_UNREACHABLE,
-                "Tunnel handshake failed: ${e.message}",
+                "Tunnel handshake failed: ${e.javaClass.simpleName}",
                 e,
             )
         }
@@ -96,7 +108,6 @@ class PooledChannelTunnelTransport(
             if (now - entry.openedAtMs <= maxIdleAgeMs) {
                 return entry.channel
             }
-            // Discard stale idle channel
             runCatching { entry.channel.close() }
         }
         return try {
@@ -104,7 +115,7 @@ class PooledChannelTunnelTransport(
         } catch (e: Exception) {
             throw TunnelConnectException(
                 ChannelHeaderCodec.REPLY_HOST_UNREACHABLE,
-                "Failed opening watch channel: ${e.message}",
+                "Failed opening watch channel: ${e.javaClass.simpleName}",
                 e,
             )
         }
@@ -118,7 +129,6 @@ class PooledChannelTunnelTransport(
                     val ch = try {
                         opener.openRawChannel()
                     } catch (_: Exception) {
-                        // Stop refilling on error; next openStream will retry directly
                         break
                     }
                     if (closed.get() || !idle.offer(PooledEntry(ch, clockMs()))) {
@@ -133,6 +143,7 @@ class PooledChannelTunnelTransport(
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
         refillPool.shutdownNow()
+        timeoutScheduler.shutdownNow()
         while (true) {
             val entry = idle.poll() ?: break
             runCatching { entry.channel.close() }

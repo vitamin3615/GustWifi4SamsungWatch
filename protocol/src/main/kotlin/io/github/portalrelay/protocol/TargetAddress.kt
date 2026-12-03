@@ -9,7 +9,6 @@ import java.net.InetAddress
  */
 object PortalPaths {
     const val CHANNEL_SOCKS = "/portalrelay/socks"
-    const val CHANNEL_BENCH_ECHO = "/portalrelay/bench/echo"
     const val CHANNEL_BENCH_BURST = "/portalrelay/bench/burst"
 
     const val MSG_PORTAL_URL = "/portalrelay/msg/portal_url"
@@ -18,6 +17,7 @@ object PortalPaths {
 
     const val DEFAULT_PROBE_URL = "http://connectivitycheck.gstatic.com/generate_204"
     const val FALLBACK_PROBE_URL = "http://neverssl.com/"
+    const val MAX_PORTAL_URL_LENGTH = 4096
 }
 
 /**
@@ -51,6 +51,9 @@ sealed class TargetAddress {
         init {
             require(host.isNotEmpty() && host.toByteArray(Charsets.UTF_8).size <= 255) {
                 "Domain length must be 1..255 bytes"
+            }
+            require(host.none { it.code <= 0x20 || it.code == 0x7F }) {
+                "Domain contains forbidden control or whitespace characters"
             }
             require(port in 1..65535) { "Invalid port: $port" }
         }

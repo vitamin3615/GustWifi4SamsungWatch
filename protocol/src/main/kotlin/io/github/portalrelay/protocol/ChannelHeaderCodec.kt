@@ -8,16 +8,6 @@ import java.io.OutputStream
 
 /**
  * Wire codec for the PortalRelay tunnel stream header sent over a Wearable ChannelClient stream.
- *
- * Request (Phone -> Watch):
- *   [version: 1 byte (0x01)]
- *   [atyp: 1 byte (0x01=IPv4, 0x03=Domain, 0x04=IPv6)]
- *   [address: 4 bytes | (1-byte len + UTF-8 bytes) | 16 bytes]
- *   [port: 2 bytes unsigned big-endian]
- *
- * Response (Watch -> Phone):
- *   [version: 1 byte (0x01)]
- *   [replyCode: 1 byte (RFC 1928 reply code: 0x00=succeeded, 0x04=host unreachable, 0x05=refused, etc.)]
  */
 object ChannelHeaderCodec {
     const val VERSION: Byte = 0x01
@@ -27,6 +17,7 @@ object ChannelHeaderCodec {
 
     const val REPLY_SUCCEEDED: Byte = 0x00
     const val REPLY_GENERAL_FAILURE: Byte = 0x01
+    const val REPLY_NOT_ALLOWED_BY_RULESET: Byte = 0x02
     const val REPLY_NETWORK_UNREACHABLE: Byte = 0x03
     const val REPLY_HOST_UNREACHABLE: Byte = 0x04
     const val REPLY_CONNECTION_REFUSED: Byte = 0x05

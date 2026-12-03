@@ -6,6 +6,11 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.io.InputStream
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
@@ -94,6 +99,44 @@ class PooledChannelTunnelTransportTest {
             transport.openStream(TargetAddress.Domain("example.com", 443))
         }
         assertEquals(ChannelHeaderCodec.REPLY_NETWORK_UNREACHABLE, ex.socksReplyCode)
+        transport.close()
+    }
+
+    @Test
+    fun abortsStalledHandshakeViaWatchdogTimeout() {
+        val channelClosed = AtomicBoolean(false)
+        val unblockLatch = CountDownLatch(1)
+
+        val transport = PooledChannelTunnelTransport(
+            opener = {
+                object : RawChannel {
+                    override val input = object : InputStream() {
+                        override fun read(): Int {
+                            unblockLatch.await(5, TimeUnit.SECONDS)
+                            throw IOException("Channel closed by handshake watchdog")
+                        }
+                    }
+                    override val output = ByteArrayOutputStream()
+                    override fun close() {
+                        channelClosed.set(true)
+                        unblockLatch.countDown()
+                    }
+                }
+            },
+            poolSize = 1,
+            handshakeTimeoutMs = 200L,
+        )
+
+        val t0 = System.currentTimeMillis()
+        assertThrows(TunnelConnectException::class.java) {
+            transport.openStream(TargetAddress.Domain("stalled.portal.local", 443))
+        }
+        val elapsed = System.currentTimeMillis() - t0
+        assertTrue("Expected watchdog to abort channel cleanly", channelClosed.get())
+        assertTrue("Expected handshake timeout quickly, took ${elapsed}ms", elapsed < 2_500L)
+
+        // Double close must be idempotent
+        transport.close()
         transport.close()
     }
 }

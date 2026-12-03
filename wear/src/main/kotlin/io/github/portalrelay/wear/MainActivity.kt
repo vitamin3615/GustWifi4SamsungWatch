@@ -55,14 +55,20 @@ class MainActivity : ComponentActivity() {
         buildUi()
         observeState()
 
-        if (intent?.getBooleanExtra(EXTRA_AUTO_CONNECT, false) == true) {
+        if (savedInstanceState == null &&
+            intent?.getBooleanExtra(EXTRA_AUTO_CONNECT, false) == true &&
+            TileLaunchAuth.verify(this, intent)
+        ) {
             startOneTapConnect()
         }
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        if (intent.getBooleanExtra(EXTRA_AUTO_CONNECT, false)) {
+        setIntent(intent)
+        if (intent.getBooleanExtra(EXTRA_AUTO_CONNECT, false) &&
+            TileLaunchAuth.verify(this, intent)
+        ) {
             startOneTapConnect()
         }
     }

@@ -38,6 +38,10 @@ class PortalRelayTileService : TileService() {
                         MainActivity.EXTRA_AUTO_CONNECT,
                         ActionBuilders.booleanExtra(true),
                     )
+                    .addKeyToExtraMapping(
+                        TileLaunchAuth.EXTRA_TILE_TOKEN,
+                        ActionBuilders.stringExtra(TileLaunchAuth.getOrCreateToken(this)),
+                    )
                     .build()
             )
             .build()

@@ -5,23 +5,26 @@ on:
     tags:
       - "v*"
 
-permissions:
-  contents: write
+permissions: {}
 
 jobs:
-  build-release:
+  build-and-sign:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Set up JDK 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
         with:
           distribution: temurin
           java-version: "21"
 
       - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@48b5f213c80928ace310571dc5ec0fbbca0b2947 # v4
 
       - name: Run Tests & Lint
         run: ./gradlew :protocol:test :wear:lintStandardDebug :wear:lintAdvancedDebug :phone:lintDebug
@@ -41,6 +44,9 @@ jobs:
           KEY_PASS: ${{ secrets.RELEASE_KEY_PASSWORD }}
         run: |
           set -euo pipefail
+          umask 077
+          trap 'rm -f release.jks dist/*.aligned dist/*.idsig' EXIT
+
           TAG="${GITHUB_REF_NAME}"
           mkdir -p dist
 
@@ -49,40 +55,116 @@ jobs:
           ZIPALIGN="${BUILD_TOOLS_DIR}/zipalign"
 
           if [ -n "${KEYSTORE_B64:-}" ]; then
-            echo "$KEYSTORE_B64" | base64 -d > release.jks
-            KS_PASS="$KEYSTORE_PASS"
-            K_ALIAS="$KEY_ALIAS"
-            K_PASS="$KEY_PASS"
+            if [ -z "${KEYSTORE_PASS:-}" ] || [ -z "${KEY_ALIAS:-}" ] || [ -z "${KEY_PASS:-}" ]; then
+              echo "::error::RELEASE_KEYSTORE_BASE64 is set but one or more keystore secrets are missing."
+              exit 1
+            fi
+            printf '%s' "$KEYSTORE_B64" | base64 -d > release.jks
+            export KS_PASS="$KEYSTORE_PASS"
+            export K_ALIAS="$KEY_ALIAS"
+            export K_PASS="$KEY_PASS"
+            SIGN_MODE="Persistent project release key"
           else
-            # Fallback: generate a single shared release key for this build so :wear and :phone match
-            KS_PASS="portalrelay-ci"
-            K_ALIAS="portalrelay"
-            K_PASS="portalrelay-ci"
-            keytool -genkeypair -v -keystore release.jks -storepass "$KS_PASS" \
-              -alias "$K_ALIAS" -keypass "$K_PASS" -keyalg RSA -keysize 2048 \
+            echo "::warning::RELEASE_KEYSTORE_BASE64 is not configured; generating a one-time shared release key for this build."
+            EPHEMERAL_PASS=$(openssl rand -hex 32)
+            export KS_PASS="$EPHEMERAL_PASS"
+            export K_ALIAS="portalrelay"
+            export K_PASS="$EPHEMERAL_PASS"
+            keytool -genkeypair -keystore release.jks -storepass:env KS_PASS \
+              -alias "$K_ALIAS" -keypass:env K_PASS -keyalg RSA -keysize 2048 \
               -validity 10000 -dname "CN=PortalRelay CI, O=PortalRelay, C=US"
+            SIGN_MODE="Per-release CI shared key (always install matching Phone + Watch APKs from this same release)"
           fi
 
           sign_apk() {
             local src="$1"
             local out="$2"
             "$ZIPALIGN" -f 4 "$src" "${out}.aligned"
-            "$APKSIGNER" sign --ks release.jks --ks-pass "pass:${KS_PASS}" \
-              --ks-key-alias "$K_ALIAS" --key-pass "pass:${K_PASS}" \
+            "$APKSIGNER" sign --ks release.jks --ks-pass env:KS_PASS \
+              --ks-key-alias "$K_ALIAS" --key-pass env:K_PASS \
               --out "$out" "${out}.aligned"
             rm -f "${out}.aligned" "${out}.idsig"
-            "$APKSIGNER" verify --print-certs "$out" | grep "SHA-256"
           }
 
-          sign_apk phone/build/outputs/apk/release/phone-release-unsigned.apk "dist/PortalRelay-phone-${TAG}.apk"
-          sign_apk wear/build/outputs/apk/advanced/release/wear-advanced-release-unsigned.apk "dist/PortalRelay-wear-galaxy-watch-${TAG}.apk"
-          sign_apk wear/build/outputs/apk/standard/release/wear-standard-release-unsigned.apk "dist/PortalRelay-wear-standard-${TAG}.apk"
+          PHONE_APK="dist/PortalRelay-phone-${TAG}.apk"
+          GALAXY_APK="dist/PortalRelay-wear-galaxy-watch-${TAG}.apk"
+          STD_APK="dist/PortalRelay-wear-standard-${TAG}.apk"
 
-          rm -f release.jks
+          sign_apk phone/build/outputs/apk/release/phone-release-unsigned.apk "$PHONE_APK"
+          sign_apk wear/build/outputs/apk/advanced/release/wear-advanced-release-unsigned.apk "$GALAXY_APK"
+          sign_apk wear/build/outputs/apk/standard/release/wear-standard-release-unsigned.apk "$STD_APK"
+
+          CERT_SHA256=$("$APKSIGNER" verify --print-certs "$PHONE_APK" | grep "certificate SHA-256 digest" | head -n 1 | awk '{print $NF}')
+          echo "Shared APK signing certificate SHA-256: ${CERT_SHA256}"
+
+          # Verify all 3 APKs carry the exact same signing certificate (required by Wearable Data Layer)
+          for apk in "$PHONE_APK" "$GALAXY_APK" "$STD_APK"; do
+            apk_cert=$("$APKSIGNER" verify --print-certs "$apk" | grep "certificate SHA-256 digest" | head -n 1 | awk '{print $NF}')
+            if [ "$apk_cert" != "$CERT_SHA256" ]; then
+              echo "::error::Certificate mismatch in $apk"
+              exit 1
+            fi
+          done
+
+          (cd dist && sha256sum PortalRelay-*.apk > SHA256SUMS.txt)
+
+          cat > dist/RELEASE_NOTES.md <<EOF
+          ## Ready-to-Install APKs (${TAG})
+
+          > **Important:** Install the **Phone** APK and **Watch** APK from this **same release** so their signing certificates match (required by Wear OS Data Layer).
+
+          | File | Target Device | Notes |
+          | :--- | :--- | :--- |
+          | \`PortalRelay-phone-${TAG}.apk\` | Android Phone | Install directly on your paired Android phone |
+          | \`PortalRelay-wear-galaxy-watch-${TAG}.apk\` | Samsung Galaxy Watch (One UI Watch) | **Recommended for Galaxy Watch** — includes transactional captive-portal shield (requires one-time \`WRITE_SECURE_SETTINGS\` ADB grant) |
+          | \`PortalRelay-wear-standard-${TAG}.apk\` | Other Wear OS Watches (e.g., Pixel Watch) | Pure public APIs, zero ADB setup required |
+          | \`SHA256SUMS.txt\` | Verification | SHA-256 checksums for all APKs |
+
+          ### Signing Verification
+          - **Signing mode:** ${SIGN_MODE}
+          - **Shared APK certificate SHA-256:** \`${CERT_SHA256}\`
+
+          ### Quick Setup (Samsung Galaxy Watch)
+          1. Install \`PortalRelay-phone-${TAG}.apk\` on your phone.
+          2. Sideload \`PortalRelay-wear-galaxy-watch-${TAG}.apk\` onto your watch (\`adb install\` or Wear Installer 2).
+          3. Run once over Wireless ADB on your watch (persists across reboots):
+             \`\`\`bash
+             adb shell pm grant io.github.portalrelay android.permission.WRITE_SECURE_SETTINGS
+             \`\`\`
+
+          See [CHANGELOG.md](https://github.com/${GITHUB_REPOSITORY}/blob/${TAG}/CHANGELOG.md) and [SECURITY.md](https://github.com/${GITHUB_REPOSITORY}/blob/${TAG}/SECURITY.md) for full details.
+          EOF
+
           ls -lh dist/
 
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+      - name: Upload Signed Release Artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          generate_release_notes: true
-          files: dist/*.apk
+          name: portalrelay-release-apks
+          path: dist/
+          retention-days: 7
+
+  publish:
+    needs: build-and-sign
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download Signed Release Artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: portalrelay-release-apks
+          path: dist
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          gh release create "$TAG" \
+            dist/PortalRelay-*.apk \
+            dist/SHA256SUMS.txt \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "PortalRelay ${TAG}" \
+            --notes-file dist/RELEASE_NOTES.md

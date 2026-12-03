@@ -5,6 +5,7 @@ import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.RecordedRequest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayOutputStream
@@ -16,6 +17,8 @@ import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.Socket
 import java.net.URI
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 class Socks5ServerEndToEndTest {
@@ -216,6 +219,73 @@ class Socks5ServerEndToEndTest {
                 assertEquals(0x05.toByte(), reply[0])
                 assertEquals(ChannelHeaderCodec.REPLY_HOST_UNREACHABLE, reply[1])
             }
+            // Wait briefly for server handler finally block to decrement active count
+            Thread.sleep(100)
+            assertEquals(0, socks.activeConnectionCount)
+        }
+    }
+
+    @Test
+    fun rejectsControlCharsInDomainTarget() {
+        assertThrows(IllegalArgumentException::class.java) {
+            TargetAddress.Domain("evil.local\r\nX-Injected: 1", 80)
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            TargetAddress.Domain("bad host", 443)
+        }
+    }
+
+    @Test
+    fun enforcesMaxConnectionsAndClosesActiveClientsOnShutdown() {
+        val gate = CountDownLatch(1)
+        val blockingTransport = object : TunnelTransport {
+            override fun openStream(target: TargetAddress): TunnelStream {
+                gate.await(5, TimeUnit.SECONDS)
+                throw TunnelConnectException(ChannelHeaderCodec.REPLY_GENERAL_FAILURE, "aborted")
+            }
+
+            override fun close() = gate.countDown()
+        }
+
+        val socks = Socks5Server(blockingTransport, maxConnections = 1, handshakeTimeoutMs = 3_000)
+        val socksPort = socks.start()
+        try {
+            // Occupy the single allowed slot
+            val c1 = Socket("127.0.0.1", socksPort)
+            c1.soTimeout = 3_000
+            val out1 = c1.getOutputStream()
+            val in1 = DataInputStream(c1.getInputStream())
+            out1.write(byteArrayOf(0x05, 0x01, 0x00))
+            out1.flush()
+            assertEquals(0x05, in1.readUnsignedByte())
+            assertEquals(0x00, in1.readUnsignedByte())
+            // Send CONNECT so worker blocks inside blockingTransport
+            out1.write(byteArrayOf(0x05, 0x01, 0x00, 0x01, 10, 0, 0, 1, 0, 80))
+            out1.flush()
+
+            // Wait until slot is confirmed held
+            val deadline = System.currentTimeMillis() + 2_000
+            while (socks.activeConnectionCount < 1 && System.currentTimeMillis() < deadline) {
+                Thread.sleep(10)
+            }
+            assertEquals(1, socks.activeConnectionCount)
+
+            // Second client must be rejected immediately (closed by accept loop)
+            Socket("127.0.0.1", socksPort).use { c2 ->
+                c2.soTimeout = 1_500
+                c2.getOutputStream().write(byteArrayOf(0x05, 0x01, 0x00))
+                val b = runCatching { c2.getInputStream().read() }.getOrDefault(-1)
+                assertEquals(-1, b)
+            }
+
+            // Closing server must terminate active client c1 promptly
+            socks.close()
+            val afterClose = runCatching { in1.read() }.getOrDefault(-1)
+            assertEquals(-1, afterClose)
+            c1.close()
+        } finally {
+            gate.countDown()
+            socks.close()
         }
     }
 }

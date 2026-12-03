@@ -10,30 +10,43 @@ import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketException
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.Semaphore
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Fail-closed loopback RFC 1928 SOCKS5 server for Phone-side WebView ProxyController.
  *
- * Security & correctness invariants:
- * - Binds strictly to 127.0.0.1 (loopback only).
+ * Security & resource invariants:
+ * - Binds strictly to IPv4 127.0.0.1 on an ephemeral port.
  * - Implements only NO_AUTH (0x00) and TCP CONNECT (0x01).
- * - Explicitly rejects BIND (0x02) and UDP ASSOCIATE (0x03) with 0x07 (Command Not Supported),
- *   causing Chromium to disable QUIC/UDP and route all traffic over TCP.
- * - Supports IPv4 (0x01), Domain (0x03 — remote DNS on watch), and IPv6 (0x04).
+ * - Explicitly rejects BIND (0x02) and UDP ASSOCIATE (0x03) with 0x07 (Command Not Supported).
+ * - Bounds concurrent connections via [maxConnections] to prevent thread/FD exhaustion.
+ * - Enforces handshake timeout ([handshakeTimeoutMs]) and tunnel idle timeout ([idleTimeoutMs]).
+ * - Tracks all open client sockets so [close] terminates active streams immediately.
  * - Fails closed: never opens a direct local socket if [transport] fails.
  */
 class Socks5Server(
     private val transport: TunnelTransport,
+    private val maxConnections: Int = 32,
+    private val handshakeTimeoutMs: Int = 15_000,
+    private val idleTimeoutMs: Int = 120_000,
     private val onEvent: (String) -> Unit = {},
 ) : Closeable {
+
+    init {
+        require(maxConnections in 1..256) { "maxConnections must be in 1..256" }
+    }
 
     private val running = AtomicBoolean(false)
     private val activeConnections = AtomicLong(0)
     private val totalConnections = AtomicLong(0)
+    private val connectionSlots = Semaphore(maxConnections)
+    private val activeSockets = ConcurrentHashMap.newKeySet<Socket>()
     private val executor: ExecutorService = Executors.newCachedThreadPool { r ->
         Thread(r, "portalrelay-socks5").apply { isDaemon = true }
     }
@@ -56,7 +69,7 @@ class Socks5Server(
         val ipv4Loopback = InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))
         val ss = ServerSocket(bindPort, 64, ipv4Loopback)
         serverSocket = ss
-        onEvent("SOCKS5 listening on 127.0.0.1:${ss.localPort}")
+        onEvent("Tunnel listening on 127.0.0.1:${ss.localPort}")
         executor.execute { acceptLoop(ss) }
         return ss.localPort
     }
@@ -68,50 +81,67 @@ class Socks5Server(
             } catch (_: SocketException) {
                 break
             } catch (e: IOException) {
-                if (running.get()) onEvent("SOCKS5 accept error: ${e.message}")
+                if (running.get()) onEvent("Proxy accept error: ${e.javaClass.simpleName}")
                 break
             }
+            if (!connectionSlots.tryAcquire()) {
+                runCatching { client.close() }
+                continue
+            }
             totalConnections.incrementAndGet()
-            executor.execute { handleClient(client) }
+            try {
+                executor.execute { handleClient(client) }
+            } catch (_: Exception) {
+                connectionSlots.release()
+                runCatching { client.close() }
+            }
         }
     }
 
     private fun handleClient(client: Socket) {
         activeConnections.incrementAndGet()
-        client.use { socket ->
-            socket.tcpNoDelay = true
-            val input = DataInputStream(socket.getInputStream())
-            val output = socket.getOutputStream()
+        activeSockets.add(client)
+        try {
+            client.use { socket ->
+                socket.tcpNoDelay = true
+                socket.soTimeout = handshakeTimeoutMs
+                val input = DataInputStream(socket.getInputStream())
+                val output = socket.getOutputStream()
 
-            try {
-                if (!performGreeting(input, output)) return
+                try {
+                    if (!performGreeting(input, output)) return
 
-                val target = parseConnectRequest(input, output) ?: return
-                val stream = try {
-                    transport.openStream(target)
-                } catch (e: TunnelConnectException) {
-                    sendReply(output, e.socksReplyCode)
-                    onEvent("CONNECT ${target.hostForLogging()}:${target.port} failed (${e.message})")
-                    return
-                } catch (e: Exception) {
-                    sendReply(output, ChannelHeaderCodec.REPLY_GENERAL_FAILURE)
-                    onEvent("CONNECT ${target.hostForLogging()}:${target.port} error (${e.message})")
-                    return
+                    val target = parseConnectRequest(input, output) ?: return
+                    val stream = try {
+                        transport.openStream(target)
+                    } catch (e: TunnelConnectException) {
+                        sendReply(output, e.socksReplyCode)
+                        onEvent("Watch connection failed (code=${e.socksReplyCode})")
+                        return
+                    } catch (_: Exception) {
+                        sendReply(output, ChannelHeaderCodec.REPLY_GENERAL_FAILURE)
+                        onEvent("Watch tunnel unavailable")
+                        return
+                    }
+
+                    stream.use { tunnel ->
+                        sendReply(output, ChannelHeaderCodec.REPLY_SUCCEEDED)
+                        socket.soTimeout = idleTimeoutMs
+                        pipeBidirectional(socket, tunnel)
+                    }
+                } catch (_: EOFException) {
+                    // Client closed cleanly during handshake
+                } catch (_: SocketException) {
+                    // Socket reset/closed
+                } catch (_: IOException) {
+                    // Timeout or broken pipe
                 }
-
-                stream.use { tunnel ->
-                    sendReply(output, ChannelHeaderCodec.REPLY_SUCCEEDED)
-                    pipeBidirectional(socket, tunnel)
-                }
-            } catch (_: EOFException) {
-                // Client closed cleanly during handshake
-            } catch (_: SocketException) {
-                // Socket reset/closed
-            } catch (e: Exception) {
-                onEvent("SOCKS5 client error: ${e.message}")
             }
+        } finally {
+            activeSockets.remove(client)
+            activeConnections.decrementAndGet()
+            connectionSlots.release()
         }
-        activeConnections.decrementAndGet()
     }
 
     private fun performGreeting(input: DataInputStream, output: OutputStream): Boolean {
@@ -142,7 +172,6 @@ class Socks5Server(
             return null
         }
 
-        // Parse address even if command is unsupported so we drain the request cleanly.
         val parsedTarget: TargetAddress? = when (atyp) {
             0x01 -> {
                 val addr = ByteArray(4)
@@ -156,7 +185,7 @@ class Socks5Server(
                 input.readFully(hostBytes)
                 val port = input.readUnsignedShort()
                 if (len > 0 && port in 1..65535) {
-                    TargetAddress.Domain(String(hostBytes, Charsets.UTF_8), port)
+                    runCatching { TargetAddress.Domain(String(hostBytes, Charsets.UTF_8), port) }.getOrNull()
                 } else {
                     null
                 }
@@ -188,10 +217,7 @@ class Socks5Server(
     }
 
     private fun sendReply(output: OutputStream, replyCode: Byte) {
-        // VER=5, REP=replyCode, RSV=0, ATYP=IPv4(1), BND.ADDR=0.0.0.0, BND.PORT=0
-        output.write(
-            byteArrayOf(0x05, replyCode, 0x00, 0x01, 0, 0, 0, 0, 0, 0)
-        )
+        output.write(byteArrayOf(0x05, replyCode, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
         output.flush()
     }
 
@@ -207,13 +233,13 @@ class Socks5Server(
         try {
             copyStream(client.getInputStream(), tunnel.output)
         } catch (_: IOException) {
-            // Upstream ended or reset
+            // Upstream ended or timed out
         } finally {
             runCatching { tunnel.close() }
             try {
-                downstream.get()
+                downstream.get(5, TimeUnit.SECONDS)
             } catch (_: Exception) {
-                // Ignore cancellation/errors during teardown
+                downstream.cancel(true)
             }
         }
     }
@@ -232,6 +258,11 @@ class Socks5Server(
         if (running.compareAndSet(true, false)) {
             runCatching { serverSocket?.close() }
             serverSocket = null
+            // Close all active client sockets immediately to unblock socket I/O
+            for (sock in activeSockets) {
+                runCatching { sock.close() }
+            }
+            activeSockets.clear()
             executor.shutdownNow()
         }
     }
