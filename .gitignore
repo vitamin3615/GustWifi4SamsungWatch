@@ -1,0 +1,16 @@
+*.iml
+.gradle/
+.kotlin/
+local.properties
+__pycache__/
+.idea/
+.DS_Store
+build/
+**/build/
+captures/
+.cxx/
+*.apk
+*.aab
+*.keystore
+*.jks
+spike-logs/

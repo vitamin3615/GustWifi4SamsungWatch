@@ -1,0 +1,88 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Run Tests & Lint
+        run: ./gradlew :protocol:test :wear:lintStandardDebug :wear:lintAdvancedDebug :phone:lintDebug
+
+      - name: Assemble R8 Minified Release APKs
+        run: >
+          ./gradlew
+          :wear:assembleStandardRelease
+          :wear:assembleAdvancedRelease
+          :phone:assembleRelease
+
+      - name: Sign Release APKs with Shared Certificate
+        env:
+          KEYSTORE_B64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.RELEASE_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.RELEASE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          mkdir -p dist
+
+          BUILD_TOOLS_DIR=$(ls -d "${ANDROID_HOME}/build-tools/"* | sort -V | tail -n 1)
+          APKSIGNER="${BUILD_TOOLS_DIR}/apksigner"
+          ZIPALIGN="${BUILD_TOOLS_DIR}/zipalign"
+
+          if [ -n "${KEYSTORE_B64:-}" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > release.jks
+            KS_PASS="$KEYSTORE_PASS"
+            K_ALIAS="$KEY_ALIAS"
+            K_PASS="$KEY_PASS"
+          else
+            # Fallback: generate a single shared release key for this build so :wear and :phone match
+            KS_PASS="portalrelay-ci"
+            K_ALIAS="portalrelay"
+            K_PASS="portalrelay-ci"
+            keytool -genkeypair -v -keystore release.jks -storepass "$KS_PASS" \
+              -alias "$K_ALIAS" -keypass "$K_PASS" -keyalg RSA -keysize 2048 \
+              -validity 10000 -dname "CN=PortalRelay CI, O=PortalRelay, C=US"
+          fi
+
+          sign_apk() {
+            local src="$1"
+            local out="$2"
+            "$ZIPALIGN" -f 4 "$src" "${out}.aligned"
+            "$APKSIGNER" sign --ks release.jks --ks-pass "pass:${KS_PASS}" \
+              --ks-key-alias "$K_ALIAS" --key-pass "pass:${K_PASS}" \
+              --out "$out" "${out}.aligned"
+            rm -f "${out}.aligned" "${out}.idsig"
+            "$APKSIGNER" verify --print-certs "$out" | grep "SHA-256"
+          }
+
+          sign_apk phone/build/outputs/apk/release/phone-release-unsigned.apk "dist/PortalRelay-phone-${TAG}.apk"
+          sign_apk wear/build/outputs/apk/advanced/release/wear-advanced-release-unsigned.apk "dist/PortalRelay-wear-galaxy-watch-${TAG}.apk"
+          sign_apk wear/build/outputs/apk/standard/release/wear-standard-release-unsigned.apk "dist/PortalRelay-wear-standard-${TAG}.apk"
+
+          rm -f release.jks
+          ls -lh dist/
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: dist/*.apk

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">PortalRelay</string>
+    <string name="tile_label">Guest Wi-Fi Sign-In</string>
+    <string name="tile_description">Sign into captive-portal guest Wi-Fi via your phone</string>
+</resources>
